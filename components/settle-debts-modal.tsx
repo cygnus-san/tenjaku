@@ -38,6 +38,7 @@ interface SettleDebtsModalProps {
   members?: User[];
   showIndividualView?: boolean;
   selectedFriendId?: string | null;
+  defaultCurrency?: string; // <-- add this
 }
 
 export function SettleDebtsModal({
@@ -48,6 +49,7 @@ export function SettleDebtsModal({
   members = [],
   showIndividualView = false,
   selectedFriendId = null,
+  defaultCurrency,
 }: SettleDebtsModalProps) {
   const user = useAuthStore((state) => state.user);
   const {
@@ -61,6 +63,8 @@ export function SettleDebtsModal({
   const [excludedFriendIds, setExcludedFriendIds] = useState<string[]>([]);
   const [totalAmount, setTotalAmount] = useState("0");
   const [individualAmount, setIndividualAmount] = useState("0");
+  const [selectedChain, setSelectedChain] = useState<string | null>(null);
+  const [availableChainsForToken, setAvailableChainsForToken] = useState<string[]>([]);
 
   const settleDebtMutation = useSettleDebt(groupId);
   const queryClient = useQueryClient();
@@ -132,19 +136,25 @@ export function SettleDebtsModal({
   // Fetch available tokens
   useEffect(() => {
     if (isOpen && organizedCurrencies) {
-      // Pick the first chain token as default
       const chainCurrencies = Object.values(organizedCurrencies.chainGroups || {}).flat();
-      if (chainCurrencies.length > 0) {
+      let tokenToSelect = chainCurrencies[0];
+      if (defaultCurrency) {
+        const match = chainCurrencies.find(
+          (t) => t.symbol === defaultCurrency
+        );
+        if (match) tokenToSelect = match;
+      }
+      if (tokenToSelect) {
         setSelectedToken({
-          id: chainCurrencies[0].id,
-          symbol: chainCurrencies[0].symbol,
-          name: chainCurrencies[0].name,
-          chainId: chainCurrencies[0].chainId || undefined,
-          type: chainCurrencies[0].type,
+          id: tokenToSelect.id,
+          symbol: tokenToSelect.symbol,
+          name: tokenToSelect.name,
+          chainId: tokenToSelect.chainId || undefined,
+          type: tokenToSelect.type,
         });
       }
     }
-  }, [isOpen, organizedCurrencies]);
+  }, [isOpen, organizedCurrencies, defaultCurrency]);
 
   // Update individualAmount when selectedUser changes
   useEffect(() => {
@@ -157,6 +167,52 @@ export function SettleDebtsModal({
       }
     }
   }, [selectedUser]);
+
+  // Update available chains when selectedToken changes
+  useEffect(() => {
+    if (selectedToken && organizedCurrencies) {
+      // Find all tokens with the same symbol (across chains)
+      const chainCurrencies = Object.values(organizedCurrencies.chainGroups || {}).flat();
+      const matchingTokens = chainCurrencies.filter(
+        (t) => t.symbol === selectedToken.symbol
+      );
+      const chains = matchingTokens.map((t) => t.chainId).filter(Boolean) as string[];
+      setAvailableChainsForToken(chains);
+      // Auto-select if only one chain
+      if (chains.length === 1) {
+        setSelectedChain(chains[0]);
+      } else {
+        setSelectedChain(selectedToken.chainId || null);
+      }
+    } else {
+      setAvailableChainsForToken([]);
+      setSelectedChain(null);
+    }
+  }, [selectedToken, organizedCurrencies]);
+
+  // When chain changes, update selectedToken to the token on that chain
+  useEffect(() => {
+    if (
+      selectedToken &&
+      selectedChain &&
+      organizedCurrencies &&
+      selectedToken.chainId !== selectedChain
+    ) {
+      const chainCurrencies = Object.values(organizedCurrencies.chainGroups || {}).flat();
+      const tokenOnChain = chainCurrencies.find(
+        (t) => t.symbol === selectedToken.symbol && t.chainId === selectedChain
+      );
+      if (tokenOnChain) {
+        setSelectedToken({
+          id: tokenOnChain.id,
+          symbol: tokenOnChain.symbol,
+          name: tokenOnChain.name,
+          chainId: tokenOnChain.chainId || undefined,
+          type: tokenOnChain.type,
+        });
+      }
+    }
+  }, [selectedChain]);
 
   // Function to calculate total debts owed to all friends
   const calculateTotalDebts = (friendsList: FriendWithBalances[]) => {
@@ -196,45 +252,54 @@ export function SettleDebtsModal({
       friend.balances.some((balance) => balance.amount > 0)
     ) || [];
 
+  // Helper to get the correct wallet address based on selected chain
+  const getUserWalletAddress = () => {
+    if (selectedChain === 'aptos') {
+      const aptosWallet = wallets.find(w => w.chainId === 'aptos');
+      return aptosWallet?.address || null;
+    } else if (selectedChain === 'stellar') {
+      return userStellarAddress;
+    }
+    // Add more chains as needed
+    return null;
+  };
+
   const handleSettleOne = async (settleWith: User) => {
-    if (!wallet) {
-      toast.error("Please connect your wallet to sign the transaction.");
-      connectWallet(); // Open the wallet modal
-      return;
+    const userWalletAddress = getUserWalletAddress();
+    if (selectedChain === 'aptos') {
+      if (!userWalletAddress) {
+        toast.error("Please add your Aptos wallet address in settings first.");
+        return;
+      }
+    } else {
+      if (!wallet) {
+        toast.error("Please connect your wallet to sign the transaction.");
+        connectWallet(); // Open the wallet modal
+        return;
+      }
+      if (!userWalletAddress) {
+        toast.error("Please add your Stellar wallet address in settings first.");
+        return;
+      }
     }
-    
-    if (!userStellarAddress) {
-      toast.error("Please add your Stellar wallet address in settings first.");
-      return;
-    }
-    
-    console.log("[SettleDebtsModal] Settle One clicked", { settleWith });
-    console.log("[SettleDebtsModal] User data:", { 
-      userStellarAddress
-    });
-    
     if (!selectedToken) {
       toast.error("Please select a payment token");
       return;
     }
-
     const payload = {
       groupId,
-      address: userStellarAddress, // Use the stored address from database
+      address: userWalletAddress,
       settleWithId: settleWith.id,
       selectedTokenId: selectedToken.id,
-      selectedChainId: selectedToken.chainId,
+      selectedChainId: selectedChain || undefined,
       amount: parseFloat(individualAmount),
     };
-    console.log("[SettleDebtsModal] Calling settleDebtMutation.mutate (one)", payload);
     settleDebtMutation.mutate(payload, {
       onSuccess: () => {
-        console.log("[SettleDebtsModal] Settle One success");
         toast.success(`Successfully settled debt with ${settleWith.name}`);
         onClose();
       },
       onError: (err) => {
-        console.error("[SettleDebtsModal] Settle One error", err);
         toast.error("Failed to settle debt", {
           description: "Please try again or check your wallet connection.",
         });
@@ -243,22 +308,28 @@ export function SettleDebtsModal({
   };
 
   const handleSettleAll = async () => {
-    if (!wallet || !userStellarAddress) {
-      toast.error("Please connect your wallet to sign the transaction.");
-      connectWallet();
-      return;
+    const userWalletAddress = getUserWalletAddress();
+    if (selectedChain === 'aptos') {
+      if (!userWalletAddress) {
+        toast.error("Please add your Aptos wallet address in settings first.");
+        return;
+      }
+    } else {
+      if (!wallet || !userWalletAddress) {
+        toast.error("Please connect your wallet to sign the transaction.");
+        connectWallet();
+        return;
+      }
     }
     if (!selectedToken) {
       toast.error("Please select a payment token");
       return;
     }
-
-    // Create a payload that matches the expected structure by the API
     const payload = {
       groupId,
-      address: userStellarAddress,
+      address: userWalletAddress,
       selectedTokenId: selectedToken.id,
-      selectedChainId: selectedToken.chainId,
+      selectedChainId: selectedChain || undefined,
       amount: parseFloat(totalAmount), // or remainingTotal if that's the correct value
     };
     settleDebtMutation.mutate(payload, {
@@ -348,6 +419,23 @@ export function SettleDebtsModal({
                         <ChevronDown className="h-4 w-4 sm:h-5 sm:w-5 text-white/50" />
                       </button>
                     </div>
+
+                    {availableChainsForToken.length > 1 && (
+                      <div className="mb-3 sm:mb-4">
+                        <label className="block text-white mb-1">Select Chain</label>
+                        <select
+                          value={selectedChain || ''}
+                          onChange={e => setSelectedChain(e.target.value)}
+                          className="w-full rounded px-3 py-2 bg-black border border-white/10 text-white"
+                        >
+                          {availableChainsForToken.map(chain => (
+                            <option key={chain} value={chain}>
+                              {chain.charAt(0).toUpperCase() + chain.slice(1)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
 
                     <div className="relative">
                       <div className="w-full flex items-center justify-between rounded-full h-12 sm:h-14 px-4 sm:px-6 bg-transparent border border-white/10 text-white">
@@ -459,7 +547,7 @@ export function SettleDebtsModal({
                     isPending ||
                     remainingTotal <= 0 ||
                     friendsWithDebts.length === 0 ||
-                    !userStellarAddress
+                    !getUserWalletAddress()
                   }
                 >
                   {isPending ? (
@@ -480,6 +568,11 @@ export function SettleDebtsModal({
                     </>
                   )}
                 </button>
+                {selectedChain === 'aptos' && !getUserWalletAddress() && (
+                  <div className="text-sm text-red-400 mb-2 text-center">
+                    Please add your Aptos wallet address in settings first.
+                  </div>
+                )}
               </motion.div>
             )}
 
@@ -520,6 +613,23 @@ export function SettleDebtsModal({
                         onChange={(option) => setSelectedToken(option || null)}
                       />
                     </div>
+
+                    {availableChainsForToken.length > 1 && (
+                      <div className="mb-3 sm:mb-4">
+                        <label className="block text-white mb-1">Select Chain</label>
+                        <select
+                          value={selectedChain || ''}
+                          onChange={e => setSelectedChain(e.target.value)}
+                          className="w-full rounded px-3 py-2 bg-black border border-white/10 text-white"
+                        >
+                          {availableChainsForToken.map(chain => (
+                            <option key={chain} value={chain}>
+                              {chain.charAt(0).toUpperCase() + chain.slice(1)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
 
                     <div className="relative">
                       <div className="w-full flex items-center justify-between rounded-full h-12 sm:h-14 px-4 sm:px-6 bg-transparent border border-white/10 text-white">
@@ -584,7 +694,7 @@ export function SettleDebtsModal({
                     !selectedUser ||
                     parseFloat(individualAmount) <= 0 ||
                     !selectedToken ||
-                    !userStellarAddress
+                    !getUserWalletAddress()
                   }
                 >
                   {isPending ? (
@@ -605,6 +715,11 @@ export function SettleDebtsModal({
                     </>
                   )}
                 </button>
+                {selectedChain === 'aptos' && !getUserWalletAddress() && (
+                  <div className="text-sm text-red-400 mb-2">
+                    Please add your Aptos wallet address in settings first.
+                  </div>
+                )}
               </motion.div>
             )}
           </div>
